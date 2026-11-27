@@ -39,7 +39,13 @@ struct EtosSysdepTags :
 	Uname,
 	GetEntropy,
 	PosixSpawn,
-	Waitpid
+	Waitpid,
+	Ftruncate,
+	Fsync,
+	Unlinkat,
+	Rmdir,
+	Mkdir,
+	Mkdirat
 {};
 
 template<typename Tag>

@@ -47,12 +47,13 @@ struct SpinLock {
 	char flag = 0;
 };
 
-constexpr size_t MAX_OPEN_FILES = 32;
+constexpr size_t MAX_OPEN_FILES = 128;
 
 struct OffsetEntry {
 	bool used = false;
 	uint32_t fd = 0;
 	uint64_t offset = 0;
+	bool append = false; // O_APPEND: every write goes to the current end of file
 };
 
 SpinLock fsLock;
@@ -318,6 +319,126 @@ uint32_t resolveFolderPathLocked(const char *pathname, int *err) {
 	}
 }
 
+
+// Walk to the folder that holds the last component of `pathname` and return a
+// freshly-owned slot for it (the caller closes it), with `*leaf`/`*leafLen`
+// naming that last component (trailing slashes excluded). What every
+// operation that creates, removes or replaces a *name* needs, as opposed to
+// `resolvePathLocked`, which resolves all the way to a `File`.
+uint32_t resolveParentLocked(const char *pathname, const char **leaf, size_t *leafLen, int *err) {
+	if (!ensureRootLocked()) {
+		*err = ENOENT;
+		return UINT32_MAX;
+	}
+	pathname = skipDotSlash(pathname);
+	if (*pathname == '\0') {
+		*err = EINVAL; // the root itself has no parent to name it in
+		return UINT32_MAX;
+	}
+
+	// Start from an owned dup of the root so every folder slot this walk holds
+	// is uniformly ours to close.
+	Folder rootBorrow(rootFolderSlot);
+	Folder dup = rootBorrow.try_clone();
+	rootBorrow.release();
+	if (dup.slot() == etos::NO_SLOT) {
+		*err = EIO;
+		return UINT32_MAX;
+	}
+	uint32_t dir = dup.release();
+
+	while (true) {
+		const char *slash = pathname;
+		while (*slash != '\0' && *slash != '/')
+			slash++;
+		size_t len = static_cast<size_t>(slash - pathname);
+		const char *after = slash;
+		while (*after == '/')
+			after++;
+		if (*after == '\0') {
+			*leaf = pathname;
+			*leafLen = len;
+			return dir;
+		}
+
+		Folder dirBorrow(dir);
+		Folder folder(etos::NO_SLOT);
+		auto err2 = dirBorrow.open_folder(reinterpret_cast<const uint8_t *>(pathname), len, &folder);
+		dirBorrow.release();
+		closeSlot(dir);
+		if (!err2.is_ok()) {
+			*err = mapOpenErrno(err2);
+			return UINT32_MAX;
+		}
+		dir = folder.release();
+		pathname = after;
+	}
+}
+
+// Errno for a failed mutating call, from the declared per-method error enums
+// (idl/fs.idl). Transport failures are EIO.
+int mapMutErrno(const etos_idl::CallError<FolderCreateFileError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FolderCreateFileError::AlreadyExists: return EEXIST;
+	case FolderCreateFileError::InvalidName: return EINVAL;
+	case FolderCreateFileError::ReadOnly: return EROFS;
+	case FolderCreateFileError::NoSpace: return ENOSPC;
+	default: return EIO;
+	}
+}
+int mapMutErrno(const etos_idl::CallError<FolderCreateFolderError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FolderCreateFolderError::AlreadyExists: return EEXIST;
+	case FolderCreateFolderError::InvalidName: return EINVAL;
+	case FolderCreateFolderError::ReadOnly: return EROFS;
+	case FolderCreateFolderError::NoSpace: return ENOSPC;
+	default: return EIO;
+	}
+}
+int mapMutErrno(const etos_idl::CallError<FolderRemoveError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FolderRemoveError::NotFound: return ENOENT;
+	case FolderRemoveError::InvalidName: return EINVAL;
+	case FolderRemoveError::ReadOnly: return EROFS;
+	case FolderRemoveError::NotEmpty: return ENOTEMPTY;
+	default: return EIO;
+	}
+}
+int mapMutErrno(const etos_idl::CallError<FileWriteAtError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FileWriteAtError::ReadOnly: return EBADF; // fd was not opened for writing
+	case FileWriteAtError::NoSpace: return ENOSPC;
+	default: return EIO;
+	}
+}
+int mapMutErrno(const etos_idl::CallError<FileTruncateError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FileTruncateError::ReadOnly: return EBADF;
+	case FileTruncateError::NoSpace: return ENOSPC;
+	default: return EIO;
+	}
+}
+int mapOpenFileErrno(const etos_idl::CallError<FolderOpenFileError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FolderOpenFileError::NotAFile: return EISDIR;
+	case FolderOpenFileError::InvalidName: return EINVAL;
+	case FolderOpenFileError::NotFound: return ENOENT;
+	default: return EIO;
+	}
+}
+
 } // namespace
 
 void Sysdeps<LibcPanic>::operator()() {
@@ -351,9 +472,54 @@ int Sysdeps<Write>::operator()(int fd, void const *buf, size_t size, ssize_t *re
 	// resolvePathLocked).
 	if (fd != static_cast<int>(etos::STDOUT) && fd != etos::STDERR_FD) {
 		fsLock.lock();
-		bool isOpenFile = findEntryLocked(fd) != nullptr;
+		OffsetEntry *entry = findEntryLocked(fd);
+		if (!entry) {
+			fsLock.unlock();
+			return EBADF;
+		}
+		uint64_t offset = entry->offset;
+		bool append = entry->append;
 		fsLock.unlock();
-		return isOpenFile ? EROFS : EBADF; // initfs is read-only
+
+		File file(static_cast<uint32_t>(fd));
+		int result = 0;
+		if (append) {
+			uint64_t end = 0;
+			if (!file.size(&end).is_ok())
+				result = EIO;
+			else
+				offset = end;
+		}
+		// One request per chunk: the server's receive buffer is finite
+		// (idl/fs.idl), so a big write is a sequence of bounded WriteAt calls.
+		constexpr size_t CHUNK = 64 * 1024;
+		auto src = static_cast<const uint8_t *>(buf);
+		size_t done = 0;
+		while (result == 0 && done < size) {
+			size_t n = size - done < CHUNK ? size - done : CHUNK;
+			uint64_t wrote = 0;
+			auto err = file.write_at(offset + done, src + done, n, &wrote);
+			if (!err.is_ok()) {
+				result = mapMutErrno(err);
+				break;
+			}
+			if (wrote == 0) {
+				result = EIO;
+				break;
+			}
+			done += static_cast<size_t>(wrote);
+		}
+		file.release(); // ownership of fd stays in offsetTable, not this temporary
+		if (done == 0 && result != 0)
+			return result;
+
+		fsLock.lock();
+		entry = findEntryLocked(fd);
+		if (entry)
+			entry->offset = offset + done;
+		fsLock.unlock();
+		*ret = static_cast<ssize_t>(done); // a partial write reports what landed
+		return 0;
 	}
 	auto p = static_cast<const uint8_t *>(buf);
 	size_t written = 0;
@@ -632,19 +798,63 @@ int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, 
 	return 0;
 }
 
-// Only O_RDONLY against the read-only initfs FileSystem (well-known slot
-// `etos::FS`, handed to `run`-spawned processes by init's `cmd_run`) is
-// supported — there is no writable filesystem wired up for user processes
-// yet. The returned fd *is* the freshly opened File's object slot (see the
-// "filesystem: fd table + path resolution" section above).
+// Opens (and with O_CREAT creates) a file on the process's FS-slot FileSystem
+// (well-known slot `etos::FS`, handed to `run`-spawned processes by init's
+// `cmd_run`): the root filesystem rootfsd serves, which forwards creation and
+// removal to the volume underneath and answers READ_ONLY for the merged
+// initfs directories. The returned fd *is* the freshly opened File's object
+// slot (see the "filesystem: fd table + path resolution" section above).
 int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int *fd) {
 	(void)mode;
-	if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_CREAT))
-		return EROFS;
+	int acc = flags & O_ACCMODE;
+	bool wantWrite = acc == O_WRONLY || acc == O_RDWR;
 
 	fsLock.lock();
 	int err = 0;
-	uint32_t slot = resolvePathLocked(pathname, &err);
+	uint32_t slot;
+	if (!wantWrite && !(flags & (O_CREAT | O_TRUNC))) {
+		slot = resolvePathLocked(pathname, &err);
+	} else {
+		slot = UINT32_MAX;
+		const char *leaf = nullptr;
+		size_t leafLen = 0;
+		uint32_t parent = resolveParentLocked(pathname, &leaf, &leafLen, &err);
+		if (parent != UINT32_MAX) {
+			auto name = reinterpret_cast<const uint8_t *>(leaf);
+			OpenFlags of = OpenFlagsBits::Read | (wantWrite ? OpenFlagsBits::Write : 0);
+			Folder dir(parent); // owned: closed when `dir` goes out of scope
+			File file(etos::NO_SLOT);
+			bool opened = false;
+			if (flags & O_CREAT) {
+				auto cerr = dir.create_file(name, leafLen, of, &file);
+				if (cerr.is_ok()) {
+					opened = true;
+				} else if (cerr.kind == etos_idl::ErrKind::App &&
+				           cerr.app == FolderCreateFileError::AlreadyExists && !(flags & O_EXCL)) {
+					// Existing file: fall through to a plain open.
+				} else {
+					err = mapMutErrno(cerr);
+					goto done;
+				}
+			}
+			if (!opened) {
+				auto oerr = dir.open_file(name, leafLen, of, &file);
+				if (!oerr.is_ok()) {
+					err = mapOpenFileErrno(oerr);
+					goto done;
+				}
+			}
+			if (wantWrite && (flags & O_TRUNC) && !(flags & O_CREAT && opened)) {
+				auto terr = file.truncate(0);
+				if (!terr.is_ok()) {
+					err = mapMutErrno(terr);
+					goto done;
+				}
+			}
+			slot = file.release();
+		done:;
+		}
+	}
 	if (slot == UINT32_MAX) {
 		fsLock.unlock();
 		return err;
@@ -665,6 +875,7 @@ int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int 
 	entry->used = true;
 	entry->fd = slot;
 	entry->offset = 0;
+	entry->append = (flags & O_APPEND) != 0;
 	fsLock.unlock();
 
 	*fd = static_cast<int>(slot);
@@ -703,7 +914,7 @@ int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int f
 				return err; // report the original file-resolution error
 			closeSlot(folderSlot);
 			memset(statbuf, 0, sizeof(*statbuf));
-			statbuf->st_mode = S_IFDIR | 0555;
+			statbuf->st_mode = S_IFDIR | 0755;
 			statbuf->st_nlink = 1;
 			return 0;
 		}
@@ -724,7 +935,7 @@ int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int f
 	} else {
 		memset(statbuf, 0, sizeof(*statbuf));
 		statbuf->st_size = static_cast<off_t>(st.size);
-		statbuf->st_mode = (st.is_dir ? S_IFDIR : S_IFREG) | 0444;
+		statbuf->st_mode = (st.is_dir ? S_IFDIR | 0755 : S_IFREG | 0644);
 		statbuf->st_nlink = 1;
 	}
 
@@ -949,6 +1160,87 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
 	fill(buf->__domainname, sizeof(buf->__domainname), "");
 #endif
 	return 0;
+}
+
+
+// ── write-side path operations ───────────────────────────────────────────────
+//
+// All are `Folder` operations on the parent of the named entry
+// (idl/fs.idl); etos has no per-process cwd, so every path is relative to the
+// FS root and `AT_FDCWD` is the only directory fd accepted.
+
+int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+	fsLock.lock();
+	bool known = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	if (!known)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	auto err = file.truncate(size);
+	file.release(); // ownership of fd stays in offsetTable
+	return err.is_ok() ? 0 : mapMutErrno(err);
+}
+
+int Sysdeps<Fsync>::operator()(int fd) {
+	// Every `WriteAt` is already carried through to the block device before it
+	// replies, so there is nothing buffered here to flush.
+	fsLock.lock();
+	bool known = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	return known ? 0 : EINVAL;
+}
+
+namespace {
+int removeEntry(const char *path) {
+	fsLock.lock();
+	int err = 0;
+	const char *leaf = nullptr;
+	size_t leafLen = 0;
+	uint32_t parent = resolveParentLocked(path, &leaf, &leafLen, &err);
+	if (parent == UINT32_MAX) {
+		fsLock.unlock();
+		return err;
+	}
+	Folder dir(parent);
+	auto rerr = dir.remove(reinterpret_cast<const uint8_t *>(leaf), leafLen);
+	fsLock.unlock();
+	return rerr.is_ok() ? 0 : mapMutErrno(rerr);
+}
+} // namespace
+
+int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
+	(void)flags; // AT_REMOVEDIR and plain unlink are both `Folder.Remove`
+	if (dirfd != AT_FDCWD)
+		return ENOSYS;
+	return removeEntry(path);
+}
+
+int Sysdeps<Rmdir>::operator()(const char *path) {
+	return removeEntry(path);
+}
+
+int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
+	(void)mode;
+	fsLock.lock();
+	int err = 0;
+	const char *leaf = nullptr;
+	size_t leafLen = 0;
+	uint32_t parent = resolveParentLocked(path, &leaf, &leafLen, &err);
+	if (parent == UINT32_MAX) {
+		fsLock.unlock();
+		return err;
+	}
+	Folder dir(parent);
+	Folder made(etos::NO_SLOT);
+	auto cerr = dir.create_folder(reinterpret_cast<const uint8_t *>(leaf), leafLen, &made);
+	fsLock.unlock();
+	return cerr.is_ok() ? 0 : mapMutErrno(cerr);
+}
+
+int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
+	if (dirfd != AT_FDCWD)
+		return ENOSYS;
+	return sysdep<Mkdir>(path, mode);
 }
 
 } // namespace mlibc
