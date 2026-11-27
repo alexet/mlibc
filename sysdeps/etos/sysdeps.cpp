@@ -1243,4 +1243,55 @@ int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
 	return sysdep<Mkdir>(path, mode);
 }
 
+
+// Positional I/O: like Read/Write but at a caller-supplied offset, leaving the
+// fd's own offset untouched (File's RPCs are offset-explicit anyway).
+int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+	fsLock.lock();
+	bool known = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	if (!known)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	size_t got = 0;
+	auto err = file.read_at(static_cast<uint64_t>(off), n, static_cast<uint8_t *>(buf), n, &got);
+	file.release(); // ownership of fd stays in offsetTable
+	if (!err.is_ok())
+		return EIO;
+	*bytes_read = static_cast<ssize_t>(got);
+	return 0;
+}
+
+int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+	fsLock.lock();
+	bool known = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	if (!known)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	constexpr size_t CHUNK = 64 * 1024;
+	auto src = static_cast<const uint8_t *>(buf);
+	size_t done = 0;
+	int result = 0;
+	while (result == 0 && done < n) {
+		size_t len = n - done < CHUNK ? n - done : CHUNK;
+		uint64_t wrote = 0;
+		auto err = file.write_at(static_cast<uint64_t>(off) + done, src + done, len, &wrote);
+		if (!err.is_ok()) {
+			result = mapMutErrno(err);
+			break;
+		}
+		if (wrote == 0) {
+			result = EIO;
+			break;
+		}
+		done += static_cast<size_t>(wrote);
+	}
+	file.release();
+	if (done == 0 && result != 0)
+		return result;
+	*bytes_written = static_cast<ssize_t>(done);
+	return 0;
+}
+
 } // namespace mlibc

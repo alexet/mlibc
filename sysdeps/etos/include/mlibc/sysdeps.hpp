@@ -45,7 +45,9 @@ struct EtosSysdepTags :
 	Unlinkat,
 	Rmdir,
 	Mkdir,
-	Mkdirat
+	Mkdirat,
+	Pread,
+	Pwrite
 {};
 
 template<typename Tag>
