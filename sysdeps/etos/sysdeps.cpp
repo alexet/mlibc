@@ -428,6 +428,20 @@ int mapMutErrno(const etos_idl::CallError<FileTruncateError> &e) {
 	default: return EIO;
 	}
 }
+int mapMutErrno(const etos_idl::CallError<FolderRenameError> &e) {
+	if (e.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (e.app) {
+	case FolderRenameError::NotFound: return ENOENT;
+	case FolderRenameError::InvalidName: return EINVAL;
+	case FolderRenameError::ReadOnly: return EROFS;
+	case FolderRenameError::NotEmpty: return ENOTEMPTY;
+	case FolderRenameError::NoSpace: return ENOSPC;
+	case FolderRenameError::IsAFolder: return EISDIR;
+	case FolderRenameError::NotAFolder: return ENOTDIR;
+	default: return EIO;
+	}
+}
 int mapOpenFileErrno(const etos_idl::CallError<FolderOpenFileError> &e) {
 	if (e.kind != etos_idl::ErrKind::App)
 		return EIO;
@@ -1292,6 +1306,93 @@ int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ss
 		return result;
 	*bytes_written = static_cast<ssize_t>(done);
 	return 0;
+}
+
+
+// `rename` is same-folder only (`Folder.Rename`, idl/fs.idl): both names must
+// live in the same directory, otherwise `EXDEV` — the standard signal for
+// callers to fall back to copy + unlink. Directories are compared by their
+// normalised parent path: with no symlinks and no `..`, equal strings are
+// exactly equal directories.
+namespace {
+// Length of the directory part of `path` after `skipDotSlash`, with the
+// leaf's start in `*leafStart`. The parent is "" for a top-level name.
+const char *normalisedStart(const char *path) { return skipDotSlash(path); }
+
+bool sameParent(const char *a, const char *b) {
+	a = normalisedStart(a);
+	b = normalisedStart(b);
+	auto lastSlash = [](const char *p, size_t *dirLen) {
+		// Ignore trailing slashes, then find the last '/' before the leaf.
+		size_t n = 0;
+		while (p[n] != '\0')
+			n++;
+		while (n > 0 && p[n - 1] == '/')
+			n--;
+		size_t i = n;
+		while (i > 0 && p[i - 1] != '/')
+			i--;
+		// Drop the slash run separating parent from leaf.
+		size_t d = i;
+		while (d > 0 && p[d - 1] == '/')
+			d--;
+		*dirLen = d;
+	};
+	size_t la = 0, lb = 0;
+	lastSlash(a, &la);
+	lastSlash(b, &lb);
+	if (la != lb)
+		return false;
+	for (size_t i = 0; i < la; i++) {
+		if (a[i] != b[i])
+			return false;
+	}
+	return true;
+}
+} // namespace
+
+int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
+	if (!sameParent(path, new_path))
+		return EXDEV;
+
+	fsLock.lock();
+	int err = 0;
+	const char *oldLeaf = nullptr, *newLeaf = nullptr;
+	size_t oldLen = 0, newLen = 0;
+	uint32_t parent = resolveParentLocked(path, &oldLeaf, &oldLen, &err);
+	if (parent == UINT32_MAX) {
+		fsLock.unlock();
+		return err;
+	}
+	// The parents are the same directory, so the second split only has to
+	// produce the new leaf; its folder slot is released straight away.
+	uint32_t parent2 = resolveParentLocked(new_path, &newLeaf, &newLen, &err);
+	if (parent2 == UINT32_MAX) {
+		closeSlot(parent);
+		fsLock.unlock();
+		return err;
+	}
+	closeSlot(parent2);
+
+	Folder dir(parent); // owned: closed when `dir` goes out of scope
+	// Both names travel in one buffer, back to back, with the split index sent
+	// separately (idl/fs.idl: idlc carries one buffer parameter per method).
+	uint8_t names[2 * (__MLIBC_NAME_MAX + 1)];
+	if (oldLen > __MLIBC_NAME_MAX || newLen > __MLIBC_NAME_MAX) {
+		fsLock.unlock();
+		return ENAMETOOLONG;
+	}
+	memcpy(names, oldLeaf, oldLen);
+	memcpy(names + oldLen, newLeaf, newLen);
+	auto rerr = dir.rename(oldLen, names, oldLen + newLen);
+	fsLock.unlock();
+	return rerr.is_ok() ? 0 : mapMutErrno(rerr);
+}
+
+int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
+	if (olddirfd != AT_FDCWD || newdirfd != AT_FDCWD)
+		return ENOSYS;
+	return sysdep<Rename>(old_path, new_path);
 }
 
 } // namespace mlibc
