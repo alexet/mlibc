@@ -31,11 +31,17 @@ namespace mlibc {
 // integer naming a kernel-tracked resource, closed by a dedicated syscall —
 // see `kernel/src/process.rs`'s slot-reusing `Vec<Slot>`), so `Open` hands the
 // freshly-opened `File`'s object slot back directly as the POSIX fd; no
-// separate fd-allocation layer. The only extra state needed is the read/write
-// offset, since etos's `File` RPCs are offset-explicit (`read_at`/`write_at`),
-// not stream-positioned like POSIX `read`/`write`. fd 0/1/2 are never real
+// separate fd-allocation layer. The only extra state needed is the offset
+// (etos's `File` RPCs are offset-explicit — `read_at`/`write_at` — not stream
+// positioned like POSIX `read`/`write`) and `O_APPEND`. fd 0/1/2 are never real
 // files (they're the stdin/stdout pipes and the self-Proc capability) so they
 // never appear in this table.
+//
+// Paths: every `Dir` method of idl/fs.idl takes a whole relative path, so a
+// POSIX path is normalised once (`normalizePath`) and handed to the process's
+// root `Dir` in a single RPC. etos has no per-process cwd, so every path is
+// relative to the root of the `FileSystem` at `etos::FS`, and the only
+// `*at()` directory accepted is `AT_FDCWD`.
 namespace {
 
 struct SpinLock {
@@ -51,12 +57,13 @@ constexpr size_t MAX_OPEN_FILES = 32;
 
 struct OffsetEntry {
 	bool used = false;
+	bool append = false;
 	uint32_t fd = 0;
 	uint64_t offset = 0;
 };
 
 SpinLock fsLock;
-uint32_t rootFolderSlot = etos::NO_SLOT; // lazily opened, guarded by fsLock
+uint32_t rootDirSlot = etos::NO_SLOT; // lazily opened, guarded by fsLock
 OffsetEntry offsetTable[MAX_OPEN_FILES];
 
 // ── directories: OpenDir/ReadEntries (opendir/readdir) ─────────────────────
@@ -64,9 +71,7 @@ OffsetEntry offsetTable[MAX_OPEN_FILES];
 // Separate from `offsetTable` above: a directory has no byte offset to
 // track (idl/fs.idl's `DirStream.Next()` is itself the whole iteration
 // cursor, server-side), so the only per-open state is which `DirStream`
-// object slot backs a given fd. Kept in its own small table, guarded by the
-// same `fsLock`, rather than reusing `OffsetEntry` for a field it'd never
-// use.
+// object slot backs a given fd.
 constexpr size_t MAX_OPEN_DIRS = 16;
 
 struct DirEntryHandle {
@@ -78,12 +83,11 @@ struct DirEntryHandle {
 DirEntryHandle dirTable[MAX_OPEN_DIRS];
 
 // A directory "fd" here is never a real object-table slot (unlike a file
-// fd, which *is* the File object's slot directly — see this section's own
-// header comment) — it's a synthetic index into `dirTable`. Offsetting by
-// a large constant keeps it from ever colliding with a real slot number
-// (small positive integers, assigned low-to-high by the kernel) so a
-// caller passing a directory fd into a file-fd path (or vice versa) fails
-// a lookup instead of aliasing some unrelated open file.
+// fd, which *is* the File object's slot directly) — it's a synthetic index
+// into `dirTable`. Offsetting by a large constant keeps it from ever colliding
+// with a real slot number (small positive integers, assigned low-to-high by
+// the kernel) so a caller passing a directory fd into a file-fd path (or vice
+// versa) fails a lookup instead of aliasing some unrelated open file.
 constexpr uint32_t DIR_FD_BASE = 0x40000000;
 
 DirEntryHandle *findDirEntryLocked(int fd) {
@@ -95,8 +99,7 @@ DirEntryHandle *findDirEntryLocked(int fd) {
 	return &dirTable[idx];
 }
 
-// Close an object slot, via the generated client's shared runtime (the same
-// global RPC-close call thread.cpp's own closeSlot-equivalent uses).
+// Close an object slot, via the generated client's shared runtime.
 void closeSlot(uint32_t slot) {
 	etos_idl::rpc_close(slot);
 }
@@ -109,213 +112,133 @@ OffsetEntry *findEntryLocked(int fd) {
 	return nullptr;
 }
 
-// Any declared `App` error from a Folder.OpenFile/OpenFolder call maps to
-// ENOENT: real servers almost always produce `NOT_FOUND` here (see
-// idl/fs.idl's header comment). The one exception is rootfsd answering
-// `OpenFile` on a mountpoint with `NOT_A_FILE` — a directory, so the open
-// fails either way and ENOENT is not a misreport, just less specific than
-// EISDIR would be. The remaining declared variants (NOT_A_FOLDER/
-// PERMISSION_DENIED/INVALID_NAME) aren't produced by any real server today,
-// so there's nothing finer to distinguish yet. A transport-level failure maps
-// to EIO, matching this function's previous raw-syscall behavior.
+// idl/fs.idl's one shared `FsError`, as an errno. A transport-level failure
+// (the server is gone, the reply didn't fit) has no finer meaning: EIO.
 template <typename E>
-int mapOpenErrno(const etos_idl::CallError<E> &err) {
-	return err.kind == etos_idl::ErrKind::App ? ENOENT : EIO;
+int fsErrno(const etos_idl::CallError<E> &err) {
+	if (err.kind != etos_idl::ErrKind::App)
+		return EIO;
+	switch (err.app) {
+	case FsError::AccessDenied: return EACCES;
+	case FsError::AlreadyExists: return EEXIST;
+	case FsError::NotFound: return ENOENT;
+	case FsError::ReadOnly: return EROFS;
+	case FsError::InvalidPath: return EINVAL;
+	case FsError::NotADir: return ENOTDIR;
+	case FsError::NoSpace: return ENOSPC;
+	case FsError::IoError: return EIO;
+	case FsError::IsADir: return EISDIR;
+	case FsError::NotEmpty: return ENOTEMPTY;
+	case FsError::CrossDevice: return EXDEV;
+	case FsError::Busy: return EBUSY;
+	case FsError::NotSupported: return ENOTSUP;
+	case FsError::InvalidArgument: return EINVAL;
+	}
+	return EIO;
 }
 
-// Open the process's FS-slot FileSystem's root Folder once and cache its
-// slot. Fails if the process wasn't `run`-spawned with a FileSystem
-// capability at the well-known `etos::FS` slot.
+constexpr Rights ALL_RIGHTS =
+    RightsBits::Read | RightsBits::Write | RightsBits::Enumerate | RightsBits::Modify;
+
+// Open the process's FS-slot FileSystem's root Dir once and cache its slot.
+// Fails if the process wasn't `run`-spawned with a FileSystem capability at
+// the well-known `etos::FS` slot.
 bool ensureRootLocked() {
-	if (rootFolderSlot != etos::NO_SLOT)
+	if (rootDirSlot != etos::NO_SLOT)
 		return true;
-	// A zero-length `permissions` buffer still needs a non-null, aligned
-	// pointer: the kernel's generated dispatch builds a slice via
-	// `core::slice::from_raw_parts(ptr, len)`, which is UB (and trips a debug
-	// assertion) for a null `ptr` even when `len == 0`.
-	static const uint8_t kNoPermissions = 0;
 	// `etos::FS` is a borrowed, persistent per-process capability slot, not
 	// something this call owns — release the temporary wrapper immediately
-	// after the call so its destructor doesn't close it (see the matching
-	// comment on `dirBorrow` in resolvePathLocked for why this matters).
-	Folder root(etos::NO_SLOT);
+	// after the call so its destructor doesn't close it.
+	Dir root(etos::NO_SLOT);
 	FileSystem fs(etos::FS);
-	auto err = fs.root(&kNoPermissions, 0, &root);
+	auto err = fs.root(ALL_RIGHTS, &root);
 	fs.release();
 	if (!err.is_ok())
 		return false;
-	rootFolderSlot = root.release();
+	rootDirSlot = root.release();
 	return true;
 }
 
-// Skip leading '/' and any "./" segments, reducing a bare "." (or "./",
-// "././", etc.) to the empty string — the same "already at the root" case
-// an all-slashes path already reduces to. etos has no per-process cwd/chdir
-// concept, so "." always means "the FS root" here; but no `Folder` actually
-// has a child literally named ".", so leaving one as an ordinary path
-// component would always fail with NOT_FOUND rather than resolving to the
-// root. This is what makes `ls` (no args resolves to ".") and `cat ./foo`
-// style paths work instead of failing outright — confirmed as a real bug via
-// a QEMU boot where `ls` silently failed to open "." and printed nothing
-// (compounded by etos having no real stderr, so the failure was invisible).
-const char *skipDotSlash(const char *pathname) {
-	while (true) {
-		while (*pathname == '/')
-			pathname++;
-		if (pathname[0] == '.' && (pathname[1] == '/' || pathname[1] == '\0')) {
-			pathname += 1;
+// Every generated wrapper owns (and on destruction closes) its slot; this one
+// is the persistent root and must never be closed, so it is always borrowed
+// through this and `.release()`d straight after the call.
+struct RootBorrow {
+	Dir dir{rootDirSlot};
+	~RootBorrow() { dir.release(); }
+};
+
+// A path normalised to idl/fs.idl's rules: relative to the root, components
+// separated by single `/`, no `.`/`..`/empty components (`""` is the root
+// itself). POSIX `..` is resolved lexically — there are no symlinks on etos
+// to make that wrong — and climbing above the root stays at the root, as it
+// does on any Unix.
+struct NormPath {
+	char buf[4096];
+	size_t len = 0;
+	const uint8_t *data() const { return reinterpret_cast<const uint8_t *>(buf); }
+};
+
+// Hand-rolled rather than via strlen/memcpy: this file is linked into ld.so
+// too (rtld_sources in sysdeps/etos/meson.build), which has no libc string
+// implementation available to it.
+int normalizePath(const char *in, NormPath *out) {
+	out->len = 0;
+	const char *p = in;
+	while (*p) {
+		while (*p == '/')
+			p++;
+		const char *start = p;
+		while (*p && *p != '/')
+			p++;
+		size_t n = static_cast<size_t>(p - start);
+		if (n == 0 || (n == 1 && start[0] == '.'))
+			continue;
+		if (n == 2 && start[0] == '.' && start[1] == '.') {
+			while (out->len > 0 && out->buf[out->len - 1] != '/')
+				out->len--;
+			if (out->len > 0)
+				out->len--; // the separator before the dropped component
 			continue;
 		}
-		break;
+		size_t need = out->len + (out->len ? 1 : 0) + n;
+		if (need >= sizeof(out->buf))
+			return ENAMETOOLONG;
+		if (out->len)
+			out->buf[out->len++] = '/';
+		for (size_t i = 0; i < n; i++)
+			out->buf[out->len++] = start[i];
 	}
-	return pathname;
+	out->buf[out->len] = '\0';
+	return 0;
 }
 
-// Resolve `pathname` (relative to the FS root — leading `/` and `./` are
-// stripped; etos `Folder` names reject `..` outright, so there is no `..`
-// traversal to handle) to a freshly-opened `File` object slot. Intermediate
-// directory slots are closed as the walk descends; only the final File slot
-// is left open. Returns `UINT32_MAX` and sets `*err` on failure.
-uint32_t resolvePathLocked(const char *pathname, int *err) {
-	if (!ensureRootLocked()) {
-		*err = ENOENT;
-		return UINT32_MAX;
-	}
-	pathname = skipDotSlash(pathname);
-	if (*pathname == '\0') {
-		*err = ENOENT;
-		return UINT32_MAX;
-	}
-
-	uint32_t dir = rootFolderSlot;
-	bool dirIsRoot = true;
-
-	while (true) {
-		// Hand-rolled instead of strchr/strlen: this file is linked into
-		// ld.so too (rtld_sources in sysdeps/etos/meson.build), which has no
-		// libc string implementation available to it.
-		const char *slash = pathname;
-		while (*slash != '\0' && *slash != '/')
-			slash++;
-		size_t len = static_cast<size_t>(slash - pathname);
-		slash = (*slash == '/') ? slash : nullptr;
-		bool last = (slash == nullptr) || slash[1] == '\0';
-
-		uint32_t nextSlot = etos::NO_SLOT;
-		bool ok;
-		// `dir` is a *borrowed* slot (the persistent root folder, or an
-		// intermediate directory this loop still owns via `dirIsRoot`/manual
-		// `closeSlot` below) — never construct a bare `Folder(dir)` temporary
-		// to call a method on it, since its destructor would close `dir` at
-		// the end of the full expression regardless of ownership. `.release()`
-		// it back immediately after the call instead (confirmed as a real
-		// bug: the very first `Folder(dir).open_file(...)` call closed the
-		// root folder slot as a side effect, so every subsequent lookup
-		// failed at the transport level with `err::BAD_SOURCE`).
-		Folder dirBorrow(dir);
-		if (last) {
-			File file(etos::NO_SLOT);
-			auto err2 = dirBorrow.open_file(
-			    reinterpret_cast<const uint8_t *>(pathname), len, OpenFlagsBits::Read, &file
-			);
-			dirBorrow.release();
-			ok = err2.is_ok();
-			if (!ok) {
-				if (!dirIsRoot)
-					closeSlot(dir);
-				*err = mapOpenErrno(err2);
-				return UINT32_MAX;
-			}
-			nextSlot = file.release();
-		} else {
-			Folder folder(etos::NO_SLOT);
-			auto err2 = dirBorrow.open_folder(
-			    reinterpret_cast<const uint8_t *>(pathname), len, &folder
-			);
-			dirBorrow.release();
-			ok = err2.is_ok();
-			if (!ok) {
-				if (!dirIsRoot)
-					closeSlot(dir);
-				*err = mapOpenErrno(err2);
-				return UINT32_MAX;
-			}
-			nextSlot = folder.release();
-		}
-
-		if (!dirIsRoot)
-			closeSlot(dir);
-
-		if (last)
-			return nextSlot;
-
-		dir = nextSlot;
-		dirIsRoot = false;
-		pathname = slash + 1;
-	}
+// Normalise `path` and make sure the root is open. Caller holds `fsLock`.
+int preparePathLocked(const char *path, NormPath *out) {
+	if (!ensureRootLocked())
+		return ENOENT;
+	if (*path == '\0')
+		return ENOENT;
+	return normalizePath(path, out);
 }
 
-// Like `resolvePathLocked`, but always resolves the *last* path component as
-// a `Folder` (via `open_folder`) rather than switching to `open_file` at the
-// leaf — what `OpenDir` needs (a directory listing can only ever come from a
-// `Folder`'s own `List()`), whereas `resolvePathLocked` exists for `Open`,
-// which always wants a `File`. Kept as its own function rather than adding a
-// "resolve as folder" flag to `resolvePathLocked`: that function is already
-// covered by the fsdemo/init-boot path and isn't worth risking a regression
-// in for this addition.
-uint32_t resolveFolderPathLocked(const char *pathname, int *err) {
-	if (!ensureRootLocked()) {
-		*err = ENOENT;
-		return UINT32_MAX;
-	}
-	pathname = skipDotSlash(pathname);
-	if (*pathname == '\0') {
-		// The bare root itself — hand back a fresh, independently-owned dup of
-		// `rootFolderSlot` rather than that persistent slot directly, so the
-		// caller (OpenDir) can close it like any other resolved folder without
-		// tearing down the cached root.
-		Folder rootBorrow(rootFolderSlot);
-		Folder dup = rootBorrow.try_clone();
-		rootBorrow.release();
-		if (dup.slot() == etos::NO_SLOT) {
-			*err = EIO;
-			return UINT32_MAX;
-		}
-		return dup.release();
-	}
-
-	uint32_t dir = rootFolderSlot;
-	bool dirIsRoot = true;
-
-	while (true) {
-		const char *slash = pathname;
-		while (*slash != '\0' && *slash != '/')
-			slash++;
-		size_t len = static_cast<size_t>(slash - pathname);
-		slash = (*slash == '/') ? slash : nullptr;
-		bool last = (slash == nullptr) || slash[1] == '\0';
-
-		Folder dirBorrow(dir);
-		Folder folder(etos::NO_SLOT);
-		auto err2 = dirBorrow.open_folder(reinterpret_cast<const uint8_t *>(pathname), len, &folder);
-		dirBorrow.release();
-		if (!err2.is_ok()) {
-			if (!dirIsRoot)
-				closeSlot(dir);
-			*err = mapOpenErrno(err2);
-			return UINT32_MAX;
-		}
-		uint32_t nextSlot = folder.release();
-		if (!dirIsRoot)
-			closeSlot(dir);
-
-		if (last)
-			return nextSlot;
-
-		dir = nextSlot;
-		dirIsRoot = false;
-		pathname = slash + 1;
-	}
+void fillStat(const NodeInfo &info, struct stat *statbuf) {
+	memset(statbuf, 0, sizeof(*statbuf));
+	bool dir = info.kind == NodeKind::Dir;
+	// No permission bits on etos — access is the capability's `Rights` — so
+	// report the conventional defaults rather than anything that would make
+	// a caller refuse to try.
+	statbuf->st_mode = dir ? (S_IFDIR | 0755) : (S_IFREG | 0644);
+	statbuf->st_size = dir ? 0 : static_cast<off_t>(info.size);
+	// etos has no real inode numbers everywhere; a fixed non-zero value keeps
+	// any caller that (wrongly, but commonly) treats 0 as "no file" working.
+	statbuf->st_ino = info.node_id ? info.node_id : 1;
+	statbuf->st_nlink = 1;
+	statbuf->st_blksize = 4096;
+	statbuf->st_blocks = (statbuf->st_size + 511) / 512;
+	statbuf->st_mtim.tv_sec = static_cast<time_t>(info.modified / 1000000000);
+	statbuf->st_mtim.tv_nsec = static_cast<long>(info.modified % 1000000000);
+	statbuf->st_atim = statbuf->st_mtim;
+	statbuf->st_ctim = statbuf->st_mtim;
 }
 
 } // namespace
@@ -347,13 +270,42 @@ int Sysdeps<Isatty>::operator()(int fd) {
 int Sysdeps<Write>::operator()(int fd, void const *buf, size_t size, ssize_t *ret) {
 	// There is no stderr object: both fd 1 and fd 2 map to the STDOUT write
 	// pipe (see etos::STDERR_FD for why fd 2 is not simply rejected). Any
-	// other fd is looked up in the filesystem offset table (see
-	// resolvePathLocked).
+	// other fd is a file opened via Sysdeps<Open>, written positionally at
+	// its tracked offset (or at the end, for O_APPEND).
 	if (fd != static_cast<int>(etos::STDOUT) && fd != etos::STDERR_FD) {
 		fsLock.lock();
-		bool isOpenFile = findEntryLocked(fd) != nullptr;
+		OffsetEntry *entry = findEntryLocked(fd);
+		if (!entry) {
+			fsLock.unlock();
+			return EBADF;
+		}
+		uint64_t offset = entry->offset;
+		bool append = entry->append;
 		fsLock.unlock();
-		return isOpenFile ? EROFS : EBADF; // initfs is read-only
+
+		File file(static_cast<uint32_t>(fd));
+		if (append) {
+			NodeInfo info{};
+			auto statErr = file.stat(&info);
+			if (!statErr.is_ok()) {
+				file.release();
+				return fsErrno(statErr);
+			}
+			offset = info.size;
+		}
+		uint64_t written = 0;
+		auto err = file.write_at(offset, static_cast<const uint8_t *>(buf), size, &written);
+		file.release(); // ownership of fd stays in offsetTable, not this temporary
+		if (!err.is_ok())
+			return fsErrno(err);
+
+		fsLock.lock();
+		entry = findEntryLocked(fd);
+		if (entry)
+			entry->offset = offset + written;
+		fsLock.unlock();
+		*ret = static_cast<ssize_t>(written);
+		return 0;
 	}
 	auto p = static_cast<const uint8_t *>(buf);
 	size_t written = 0;
@@ -392,7 +344,7 @@ int Sysdeps<Read>::operator()(int fd, void *buf, unsigned long size, long *ret) 
 		auto err = file.read_at(offset, size, static_cast<uint8_t *>(buf), size, &readLen);
 		file.release(); // ownership of fd stays in offsetTable, not this temporary
 		if (!err.is_ok())
-			return EIO;
+			return fsErrno(err);
 
 		fsLock.lock();
 		entry = findEntryLocked(fd);
@@ -473,11 +425,12 @@ int Sysdeps<Seek>::operator()(int fd, off_t offset, int whence, off_t *new_offse
 	case SEEK_END: {
 		fsLock.unlock();
 		File file(static_cast<uint32_t>(fd));
-		uint64_t fileSize = 0;
-		auto err = file.size(&fileSize);
+		NodeInfo info{};
+		auto err = file.stat(&info);
 		file.release(); // ownership of fd stays in offsetTable, not this temporary
 		if (!err.is_ok())
-			return EIO;
+			return fsErrno(err);
+		uint64_t fileSize = info.size;
 		fsLock.lock();
 		entry = findEntryLocked(fd);
 		if (!entry) {
@@ -546,34 +499,32 @@ int Sysdeps<Close>::operator()(int fd) {
 // ── directories: OpenDir/ReadEntries ─────────────────────────────────────
 //
 // Backs opendir()/readdir() (mlibc's generic options/posix/generic/
-// dirent.cpp) on top of idl/fs.idl's Folder.List() -> DirStream.Next()
-// capability, the same real, server-implemented (kernel-native initfs,
-// fatd, rootfsd) protocol resolvePathLocked/Open already use for files.
-// `readdir()` calls `ReadEntries` to refill its own internal 2048-byte
-// buffer whenever it runs out of already-decoded entries, so entries don't
-// need to be produced one at a time all the way up to libc's caller — but
-// on the wire there both is, and can only be, one DirStream.Next() RPC per
-// entry (see idl/fs.idl's own header comment on why List() returns a
-// DirStream instead of a batch reply), so this loops calling Next() until
-// either the caller's buffer is full or the stream reports DirIterDone.
+// dirent.cpp) on top of idl/fs.idl's Dir.List() -> DirStream.Next().
+// `readdir()` calls `ReadEntries` to refill its own internal buffer whenever
+// it runs out of already-decoded entries; on the wire there is one
+// DirStream.Next() RPC per entry, so this loops calling Next() until either
+// the caller's buffer is full or the stream reports DirIterDone.
 int Sysdeps<OpenDir>::operator()(const char *path, int *fd) {
 	fsLock.lock();
-	int err = 0;
-	uint32_t folderSlot = resolveFolderPathLocked(path, &err);
-	if (folderSlot == UINT32_MAX) {
+	NormPath norm;
+	if (int e = preparePathLocked(path, &norm); e) {
 		fsLock.unlock();
-		return err;
+		return e;
 	}
-
-	Folder folderBorrow(folderSlot);
+	Dir dir(etos::NO_SLOT);
 	DirStream stream(etos::NO_SLOT);
-	auto err2 = folderBorrow.list(&stream);
-	folderBorrow.release();
-	closeSlot(folderSlot); // the folder slot itself isn't needed once we have its DirStream
-
-	if (!err2.is_ok()) {
+	{
+		RootBorrow root;
+		auto err = root.dir.open_dir(norm.data(), norm.len, RightsBits::Enumerate, 0, &dir);
+		if (!err.is_ok()) {
+			fsLock.unlock();
+			return fsErrno(err);
+		}
+	}
+	auto err = dir.list(&stream); // `dir` itself isn't needed once we have its stream
+	if (!err.is_ok()) {
 		fsLock.unlock();
-		return EIO; // Folder.List() declares no App error today (idl/fs.idl)
+		return fsErrno(err);
 	}
 
 	for (auto &e : dirTable) {
@@ -604,10 +555,10 @@ int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, 
 	uint8_t *out = static_cast<uint8_t *>(buffer);
 	while (used + sizeof(struct dirent) <= max_size) {
 		DirStream streamBorrow(streamSlot);
-		DirEntryInfo info{};
+		NodeKind kind{};
 		uint8_t nameBuf[__MLIBC_NAME_MAX + 1];
 		size_t nameLen = 0;
-		auto err = streamBorrow.next(&info, nameBuf, sizeof(nameBuf), &nameLen);
+		auto err = streamBorrow.next(&kind, nameBuf, sizeof(nameBuf), &nameLen);
 		streamBorrow.release();
 		if (!err.is_ok())
 			break; // DirIterDone (the only declared error) -- end of directory
@@ -615,15 +566,13 @@ int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, 
 		if (nameLen > __MLIBC_NAME_MAX)
 			nameLen = __MLIBC_NAME_MAX; // defensive: server should never send more
 		auto *ent = reinterpret_cast<struct dirent *>(out + used);
-		// etos has no real inode numbers; a fixed non-zero value keeps any
-		// caller that (wrongly, but commonly) skips d_ino==0 entries working.
 		ent->d_ino = 1;
 		// The real iteration cursor lives server-side in the DirStream, not
 		// in a seek offset a client could round-trip back in -- there's
 		// nothing meaningful to put here.
 		ent->d_off = 0;
 		ent->d_reclen = static_cast<reclen_t>(sizeof(struct dirent));
-		ent->d_type = info.is_dir ? DT_DIR : DT_REG;
+		ent->d_type = kind == NodeKind::Dir ? DT_DIR : DT_REG;
 		memcpy(ent->d_name, nameBuf, nameLen);
 		ent->d_name[nameLen] = '\0';
 		used += sizeof(struct dirent);
@@ -632,22 +581,40 @@ int Sysdeps<ReadEntries>::operator()(int handle, void *buffer, size_t max_size, 
 	return 0;
 }
 
-// Only O_RDONLY against the read-only initfs FileSystem (well-known slot
-// `etos::FS`, handed to `run`-spawned processes by init's `cmd_run`) is
-// supported — there is no writable filesystem wired up for user processes
-// yet. The returned fd *is* the freshly opened File's object slot (see the
-// "filesystem: fd table + path resolution" section above).
+// The returned fd *is* the freshly opened File's object slot (see the
+// "filesystem: fd table + path resolution" section above). `mode` is
+// ignored: etos has no permission bits, access is the capability's rights.
 int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int *fd) {
 	(void)mode;
-	if ((flags & O_ACCMODE) != O_RDONLY || (flags & O_CREAT))
-		return EROFS;
+	Rights rights = 0;
+	switch (flags & O_ACCMODE) {
+	case O_RDONLY: rights = RightsBits::Read; break;
+	case O_WRONLY: rights = RightsBits::Write; break;
+	case O_RDWR: rights = RightsBits::Read | RightsBits::Write; break;
+	default: return EINVAL;
+	}
+	OpenFlags openFlags = 0;
+	if (flags & O_CREAT)
+		openFlags |= OpenFlagsBits::Create;
+	if ((flags & O_CREAT) && (flags & O_EXCL))
+		openFlags |= OpenFlagsBits::Exclusive;
+	if ((flags & O_TRUNC) && (rights & RightsBits::Write))
+		openFlags |= OpenFlagsBits::Truncate;
 
 	fsLock.lock();
-	int err = 0;
-	uint32_t slot = resolvePathLocked(pathname, &err);
-	if (slot == UINT32_MAX) {
+	NormPath norm;
+	if (int e = preparePathLocked(pathname, &norm); e) {
 		fsLock.unlock();
-		return err;
+		return e;
+	}
+	File file(etos::NO_SLOT);
+	{
+		RootBorrow root;
+		auto err = root.dir.open_file(norm.data(), norm.len, rights, openFlags, &file);
+		if (!err.is_ok()) {
+			fsLock.unlock();
+			return fsErrno(err);
+		}
 	}
 
 	OffsetEntry *entry = nullptr;
@@ -659,82 +626,170 @@ int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int 
 	}
 	if (!entry) {
 		fsLock.unlock();
-		closeSlot(slot);
-		return EMFILE;
+		return EMFILE; // `file`'s destructor closes the slot
 	}
 	entry->used = true;
-	entry->fd = slot;
+	entry->append = (flags & O_APPEND) != 0;
+	entry->fd = file.release();
 	entry->offset = 0;
+	*fd = static_cast<int>(entry->fd);
 	fsLock.unlock();
-
-	*fd = static_cast<int>(slot);
 	return 0;
 }
 
 // Practically required for buffered stdio (fstat-based block-size probing)
 // even though it isn't in mlibc's hard-mandatory sysdep list.
 int Sysdeps<Stat>::operator()(fsfd_target fsfdt, int fd, const char *path, int flags, struct stat *statbuf) {
-	(void)flags;
-	uint32_t slot;
-	bool opened = false;
-
+	(void)flags; // no symlinks, so AT_SYMLINK_NOFOLLOW changes nothing
+	NodeInfo info{};
 	if (fsfdt == fsfd_target::fd) {
-		slot = static_cast<uint32_t>(fd);
-	} else if (fsfdt == fsfd_target::path) {
 		fsLock.lock();
-		int err = 0;
-		slot = resolvePathLocked(path, &err);
-		if (slot == UINT32_MAX) {
-			// Not a real bug in resolvePathLocked: a `File` object can never
-			// represent a directory on etos (see fatd's open_file_blocking,
-			// which rejects a directory entry with NotAFile, and the
-			// kernel-native initfs's equivalent), so this always fails for a
-			// directory path. Try resolving it as a folder instead before
-			// giving up -- there's no Folder.Stat() RPC to ask for real
-			// metadata (idl/fs.idl declares none), so this synthesizes a
-			// minimal directory stat once resolution itself succeeds. Needed
-			// for stat()/lstat() on "." (or any directory) to work at all:
-			// found via busybox's `ls`, which stats its target before ever
-			// calling opendir() and silently failed here every time.
-			int folderErr = 0;
-			uint32_t folderSlot = resolveFolderPathLocked(path, &folderErr);
-			fsLock.unlock();
-			if (folderSlot == UINT32_MAX)
-				return err; // report the original file-resolution error
-			closeSlot(folderSlot);
-			memset(statbuf, 0, sizeof(*statbuf));
-			statbuf->st_mode = S_IFDIR | 0555;
-			statbuf->st_nlink = 1;
-			return 0;
-		}
+		bool isDir = findDirEntryLocked(fd) != nullptr;
 		fsLock.unlock();
-		opened = true;
+		if (isDir) {
+			info.kind = NodeKind::Dir;
+		} else {
+			File file(static_cast<uint32_t>(fd));
+			auto err = file.stat(&info);
+			file.release(); // the fd's slot stays open
+			if (!err.is_ok())
+				return err.kind == etos_idl::ErrKind::App ? fsErrno(err) : EBADF;
+		}
+	} else if (fsfdt == fsfd_target::path || (fsfdt == fsfd_target::fd_path && fd == AT_FDCWD)) {
+		fsLock.lock();
+		NormPath norm;
+		if (int e = preparePathLocked(path, &norm); e) {
+			fsLock.unlock();
+			return e;
+		}
+		RootBorrow root;
+		auto err = root.dir.stat(norm.data(), norm.len, &info);
+		fsLock.unlock();
+		if (!err.is_ok())
+			return fsErrno(err);
 	} else {
 		return ENOSYS;
 	}
-
-	File file(slot);
-	FileStat st{};
-	auto err = file.stat(&st);
-	file.release(); // ownership of slot stays with the caller (fd or a one-shot path open)
-
-	int result = 0;
-	if (!err.is_ok()) {
-		result = EIO;
-	} else {
-		memset(statbuf, 0, sizeof(*statbuf));
-		statbuf->st_size = static_cast<off_t>(st.size);
-		statbuf->st_mode = (st.is_dir ? S_IFDIR : S_IFREG) | 0444;
-		statbuf->st_nlink = 1;
-	}
-
-	if (opened)
-		closeSlot(slot);
-	return result;
+	fillStat(info, statbuf);
+	return 0;
 }
-// Only the anonymous case is implemented — etos has no real files to back a
-// mapping with ("no file implementation, everything is a pipe/tty", see
-// Open/Seek above). This exists because mlibc's own internal allocator
+
+// ── filesystem: namespace operations ─────────────────────────────────────────
+//
+// Each is one `Dir` RPC on the root with the whole normalised path — see
+// idl/fs.idl. `*at()` variants accept only AT_FDCWD: etos has no cwd, and a
+// directory fd here is a `DirStream`, not a `Dir` a path could be resolved
+// against.
+
+namespace {
+
+int unlinkPath(const char *path, UnlinkFlags flags) {
+	fsLock.lock();
+	NormPath norm;
+	if (int e = preparePathLocked(path, &norm); e) {
+		fsLock.unlock();
+		return e;
+	}
+	RootBorrow root;
+	auto err = root.dir.unlink(norm.data(), norm.len, flags);
+	fsLock.unlock();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+int mkdirPath(const char *path) {
+	fsLock.lock();
+	NormPath norm;
+	if (int e = preparePathLocked(path, &norm); e) {
+		fsLock.unlock();
+		return e;
+	}
+	RootBorrow root;
+	Dir created(etos::NO_SLOT);
+	auto err = root.dir.open_dir(
+	    norm.data(), norm.len, 0, OpenFlagsBits::Create | OpenFlagsBits::Exclusive, &created
+	);
+	fsLock.unlock();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+int renamePath(const char *from, const char *to) {
+	fsLock.lock();
+	NormPath normFrom, normTo;
+	if (int e = preparePathLocked(from, &normFrom); e) {
+		fsLock.unlock();
+		return e;
+	}
+	if (int e = preparePathLocked(to, &normTo); e) {
+		fsLock.unlock();
+		return e;
+	}
+	PathPair pair{{normFrom.data(), normFrom.len}, {normTo.data(), normTo.len}};
+	RootBorrow root;
+	auto err = root.dir.rename(pair, root.dir, 0);
+	fsLock.unlock();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+} // namespace
+
+int Sysdeps<Unlinkat>::operator()(int dirfd, const char *path, int flags) {
+	if (dirfd != AT_FDCWD)
+		return ENOTSUP;
+	return unlinkPath(path, (flags & AT_REMOVEDIR) ? UnlinkFlagsBits::RemoveDir : 0);
+}
+
+int Sysdeps<Rmdir>::operator()(const char *path) {
+	return unlinkPath(path, UnlinkFlagsBits::RemoveDir);
+}
+
+int Sysdeps<Mkdir>::operator()(const char *path, mode_t mode) {
+	(void)mode;
+	return mkdirPath(path);
+}
+
+int Sysdeps<Mkdirat>::operator()(int dirfd, const char *path, mode_t mode) {
+	(void)mode;
+	if (dirfd != AT_FDCWD)
+		return ENOTSUP;
+	return mkdirPath(path);
+}
+
+int Sysdeps<Rename>::operator()(const char *path, const char *new_path) {
+	return renamePath(path, new_path);
+}
+
+int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdirfd, const char *new_path) {
+	if (olddirfd != AT_FDCWD || newdirfd != AT_FDCWD)
+		return ENOTSUP;
+	return renamePath(old_path, new_path);
+}
+
+int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
+	fsLock.lock();
+	bool isFile = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	if (!isFile)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	auto err = file.truncate(size);
+	file.release();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+int Sysdeps<Fsync>::operator()(int fd) {
+	fsLock.lock();
+	bool isFile = findEntryLocked(fd) != nullptr;
+	fsLock.unlock();
+	if (!isFile)
+		return EINVAL;
+	File file(static_cast<uint32_t>(fd));
+	auto err = file.sync();
+	file.release();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+// Only the anonymous case is implemented — file-backed mappings are not (a
+// `File` is an RPC object with no pages to map). This exists because mlibc's own internal allocator
 // (options/internal/generic/allocator.cpp's MemoryAllocator, used e.g. for
 // large/growth allocations distinct from the process's regular malloc) goes
 // through VmMap directly rather than AnonAllocate for every anonymous

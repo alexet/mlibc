@@ -36,6 +36,14 @@ struct EtosSysdepTags :
 	Kill,
 	OpenDir,
 	ReadEntries,
+	Unlinkat,
+	Rmdir,
+	Mkdir,
+	Mkdirat,
+	Rename,
+	Renameat,
+	Ftruncate,
+	Fsync,
 	Uname,
 	GetEntropy
 {};
