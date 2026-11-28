@@ -49,7 +49,10 @@ struct EtosSysdepTags :
 	Pread,
 	Pwrite,
 	Rename,
-	Renameat
+	Renameat,
+	GetCwd,
+	Access,
+	GetRlimit
 {};
 
 template<typename Tag>

@@ -14,6 +14,7 @@
 #include <mlibc/fsfd_target.hpp>
 #include <stdint.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 
@@ -1393,6 +1394,50 @@ int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdir
 	if (olddirfd != AT_FDCWD || newdirfd != AT_FDCWD)
 		return ENOSYS;
 	return sysdep<Rename>(old_path, new_path);
+}
+
+
+// etos has no per-process working directory: every path is relative to the FS
+// root (see `skipDotSlash`), so "the cwd" is always "/". LLVM's
+// `sys::fs::current_path`/`make_absolute` (clang) call getcwd unconditionally.
+int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
+	if (size < 2)
+		return ERANGE;
+	buffer[0] = '/';
+	buffer[1] = '\0';
+	return 0;
+}
+
+// Existence check only (there is no permission model): a path is accessible
+// if it names a file or a folder.
+int Sysdeps<Access>::operator()(const char *path, int mode) {
+	(void)mode;
+	fsLock.lock();
+	int err = 0;
+	uint32_t slot = resolvePathLocked(path, &err);
+	if (slot == UINT32_MAX)
+		slot = resolveFolderPathLocked(path, &err);
+	fsLock.unlock();
+	if (slot == UINT32_MAX)
+		return err;
+	closeSlot(slot);
+	return 0;
+}
+
+
+// No resource limits exist on etos. The one answer that matters is the stack:
+// clang's `ensureSufficientStack` reads RLIMIT_STACK to decide how deep it may
+// recurse, and `run` gives a large-stack program 16 MiB (LARGE_STACK_SIZE_PAGES);
+// everything else is unlimited.
+int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
+	if (resource == RLIMIT_STACK) {
+		limit->rlim_cur = 16ull * 1024 * 1024;
+		limit->rlim_max = 16ull * 1024 * 1024;
+	} else {
+		limit->rlim_cur = RLIM_INFINITY;
+		limit->rlim_max = RLIM_INFINITY;
+	}
+	return 0;
 }
 
 } // namespace mlibc
