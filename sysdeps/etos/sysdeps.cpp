@@ -133,6 +133,7 @@ int fsErrno(const etos_idl::CallError<E> &err) {
 	case FsError::Busy: return EBUSY;
 	case FsError::NotSupported: return ENOTSUP;
 	case FsError::InvalidArgument: return EINVAL;
+	case FsError::Stale: return ESTALE;
 	}
 	return EIO;
 }
