@@ -58,6 +58,11 @@ constexpr size_t MAX_OPEN_FILES = 32;
 struct OffsetEntry {
 	bool used = false;
 	bool append = false;
+	// The open mode, so a read on an O_WRONLY fd (or a write/ftruncate on an
+	// O_RDONLY one) fails with POSIX's EBADF up front, rather than with the
+	// EACCES the server's ACCESS_DENIED would map to.
+	bool readable = false;
+	bool writable = false;
 	uint32_t fd = 0;
 	uint64_t offset = 0;
 };
@@ -282,28 +287,29 @@ int Sysdeps<Write>::operator()(int fd, void const *buf, size_t size, ssize_t *re
 		}
 		uint64_t offset = entry->offset;
 		bool append = entry->append;
+		bool writable = entry->writable;
 		fsLock.unlock();
+		if (!writable)
+			return EBADF;
 
 		File file(static_cast<uint32_t>(fd));
-		if (append) {
-			NodeInfo info{};
-			auto statErr = file.stat(&info);
-			if (!statErr.is_ok()) {
-				file.release();
-				return fsErrno(statErr);
-			}
-			offset = info.size;
-		}
 		uint64_t written = 0;
-		auto err = file.write_at(offset, static_cast<const uint8_t *>(buf), size, &written);
+		uint64_t end = 0;
+		auto err = append
+		               // The server picks the offset under its own lock, so
+		               // concurrent appenders can't land on the same one.
+		               ? file.append(static_cast<const uint8_t *>(buf), size, &written, &end)
+		               : file.write_at(offset, static_cast<const uint8_t *>(buf), size, &written);
 		file.release(); // ownership of fd stays in offsetTable, not this temporary
 		if (!err.is_ok())
 			return fsErrno(err);
+		if (!append)
+			end = offset + written;
 
 		fsLock.lock();
 		entry = findEntryLocked(fd);
 		if (entry)
-			entry->offset = offset + written;
+			entry->offset = end;
 		fsLock.unlock();
 		*ret = static_cast<ssize_t>(written);
 		return 0;
@@ -338,7 +344,10 @@ int Sysdeps<Read>::operator()(int fd, void *buf, unsigned long size, long *ret) 
 			return EBADF;
 		}
 		uint64_t offset = entry->offset;
+		bool readable = entry->readable;
 		fsLock.unlock();
+		if (!readable)
+			return EBADF;
 
 		File file(static_cast<uint32_t>(fd));
 		size_t readLen = 0;
@@ -631,6 +640,8 @@ int Sysdeps<Open>::operator()(const char *pathname, int flags, mode_t mode, int 
 	}
 	entry->used = true;
 	entry->append = (flags & O_APPEND) != 0;
+	entry->readable = (rights & RightsBits::Read) != 0;
+	entry->writable = (rights & RightsBits::Write) != 0;
 	entry->fd = file.release();
 	entry->offset = 0;
 	*fd = static_cast<int>(entry->fd);
@@ -767,10 +778,11 @@ int Sysdeps<Renameat>::operator()(int olddirfd, const char *old_path, int newdir
 
 int Sysdeps<Ftruncate>::operator()(int fd, size_t size) {
 	fsLock.lock();
-	bool isFile = findEntryLocked(fd) != nullptr;
+	OffsetEntry *entry = findEntryLocked(fd);
+	bool writable = entry && entry->writable;
 	fsLock.unlock();
-	if (!isFile)
-		return EBADF;
+	if (!writable)
+		return EBADF; // not an open file, or not open for writing
 	File file(static_cast<uint32_t>(fd));
 	auto err = file.truncate(size);
 	file.release();
