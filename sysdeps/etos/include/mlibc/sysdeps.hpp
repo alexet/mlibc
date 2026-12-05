@@ -45,7 +45,9 @@ struct EtosSysdepTags :
 	Ftruncate,
 	Fsync,
 	Uname,
-	GetEntropy
+	GetEntropy,
+	PosixSpawn,
+	Waitpid
 {};
 
 template<typename Tag>
