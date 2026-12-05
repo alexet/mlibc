@@ -229,6 +229,10 @@ struct CapPlan {
 	size_t ncaps = 0;
 	int *opened = nullptr;
 	size_t nopened = 0;
+	// Child fds an earlier action already targeted (see `was_target`).
+	static constexpr size_t MAX_TARGETS = 64;
+	int targets[MAX_TARGETS];
+	size_t ntargets = 0;
 
 	~CapPlan() {
 		free(caps);
@@ -241,6 +245,32 @@ struct CapPlan {
 		nopened = 0;
 	}
 };
+
+
+// Slot 2 is the child's own `Proc` and slot 3 its `Log` (every process is born
+// with them), and mlibc has no stderr slot — its fd 2 is stdout. A file action
+// naming 2 or 3 would replace one of those and break the child on its first
+// `Proc` call, so: fd 2 is a no-op for dup2/close (stderr already goes where
+// stdout does) and an error for open; fd 3 is refused.
+bool child_target_ok(int fd, int &e) {
+	if (fd == 3) {
+		e = EINVAL;
+		return false;
+	}
+	return true;
+}
+
+bool was_target(const CapPlan &plan, int fd) {
+	for (size_t i = 0; i < plan.ntargets; i++)
+		if (plan.targets[i] == fd)
+			return true;
+	return false;
+}
+
+void note_target(CapPlan &plan, int fd) {
+	if (plan.ntargets < CapPlan::MAX_TARGETS)
+		plan.targets[plan.ntargets++] = fd;
+}
 
 // Builds `plan` from the defaults plus `fa`. Returns 0 or errno; on failure
 // any fds already opened for the child are closed.
@@ -271,18 +301,34 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 		case FDOP_CLOSE:
 			if (op->fd < 0)
 				e = EBADF;
-			else
+			else if (!child_target_ok(op->fd, e))
+				;
+			else if (op->fd != 2)
 				plan.caps[plan.ncaps++] = {ETOS_SPAWN_CLOSE, uint32_t(op->fd)};
+			note_target(plan, op->fd);
 			break;
 		case FDOP_DUP2:
 			if (op->srcfd < 0 || op->fd < 0 || !slot_present(uint32_t(op->srcfd)))
 				e = EBADF;
+			else if (was_target(plan, op->srcfd))
+				e = ENOTSUP; // sources name the *parent's* slots, not earlier targets
+			else if (!child_target_ok(op->fd, e))
+				;
+			else if (op->fd == 2)
+				; // no stderr slot: mlibc's fd 2 is stdout already
 			else
 				plan.caps[plan.ncaps++] = {uint32_t(op->srcfd), uint32_t(op->fd)};
+			note_target(plan, op->fd);
 			break;
 		case FDOP_OPEN: {
 			if (op->fd < 0) {
 				e = EBADF;
+				break;
+			}
+			if (!child_target_ok(op->fd, e))
+				break;
+			if (op->fd == 2) {
+				e = ENOTSUP; // no stderr slot to put a file in
 				break;
 			}
 			int fd = open(op->path, op->oflag, op->mode);
@@ -292,6 +338,7 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 			}
 			plan.opened[plan.nopened++] = fd;
 			plan.caps[plan.ncaps++] = {uint32_t(fd), uint32_t(op->fd)};
+			note_target(plan, op->fd);
 			break;
 		}
 		case FDOP_CHDIR:
