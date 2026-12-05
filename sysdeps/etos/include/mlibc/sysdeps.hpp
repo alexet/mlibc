@@ -47,7 +47,12 @@ struct EtosSysdepTags :
 	Uname,
 	GetEntropy,
 	PosixSpawn,
-	Waitpid
+	Waitpid,
+	Pread,
+	Pwrite,
+	GetCwd,
+	Access,
+	GetRlimit
 {};
 
 template<typename Tag>

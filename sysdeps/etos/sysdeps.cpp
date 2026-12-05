@@ -14,6 +14,7 @@
 #include <mlibc/fsfd_target.hpp>
 #include <stdint.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
 
@@ -1016,6 +1017,108 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
 #else
 	fill(buf->__domainname, sizeof(buf->__domainname), "");
 #endif
+	return 0;
+}
+
+
+// ── positional I/O, cwd, access, rlimit ──────────────────────────────────────
+
+// Like Read/Write but at a caller-supplied offset, leaving the fd's own offset
+// untouched (File's RPCs are offset-explicit anyway). Needed by LLVM/clang.
+int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+	fsLock.lock();
+	OffsetEntry *entry = findEntryLocked(fd);
+	bool readable = entry && entry->readable;
+	fsLock.unlock();
+	if (!entry)
+		return EBADF;
+	if (!readable)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	size_t got = 0;
+	auto err = file.read_at(static_cast<uint64_t>(off), n, static_cast<uint8_t *>(buf), n, &got);
+	file.release(); // ownership of fd stays in offsetTable
+	if (!err.is_ok())
+		return fsErrno(err);
+	*bytes_read = static_cast<ssize_t>(got);
+	return 0;
+}
+
+int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+	fsLock.lock();
+	OffsetEntry *entry = findEntryLocked(fd);
+	bool writable = entry && entry->writable;
+	fsLock.unlock();
+	if (!entry || !writable)
+		return EBADF;
+	File file(static_cast<uint32_t>(fd));
+	// One request per chunk: a request carries its data, and the server's
+	// receive buffer is finite (idl/fs.idl), so a big write is bounded calls.
+	constexpr size_t CHUNK = 64 * 1024;
+	auto src = static_cast<const uint8_t *>(buf);
+	size_t done = 0;
+	int result = 0;
+	while (result == 0 && done < n) {
+		size_t len = n - done < CHUNK ? n - done : CHUNK;
+		uint64_t wrote = 0;
+		auto err = file.write_at(static_cast<uint64_t>(off) + done, src + done, len, &wrote);
+		if (!err.is_ok()) {
+			result = fsErrno(err);
+			break;
+		}
+		if (wrote == 0) {
+			result = EIO;
+			break;
+		}
+		done += static_cast<size_t>(wrote);
+	}
+	file.release();
+	if (done == 0 && result != 0)
+		return result;
+	*bytes_written = static_cast<ssize_t>(done); // a partial write reports what landed
+	return 0;
+}
+
+// etos has no per-process working directory: every path is relative to the FS
+// root (see `normalizePath`), so "the cwd" is always "/". LLVM's
+// `sys::fs::current_path`/`make_absolute` (clang) call getcwd unconditionally.
+int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
+	if (size < 2)
+		return ERANGE;
+	buffer[0] = '/';
+	buffer[1] = '\0';
+	return 0;
+}
+
+// Existence check only (there is no permission model — access is the
+// capability's `Rights`): a path is accessible if it names anything.
+int Sysdeps<Access>::operator()(const char *path, int mode) {
+	(void)mode;
+	fsLock.lock();
+	NormPath norm;
+	if (int e = preparePathLocked(path, &norm); e) {
+		fsLock.unlock();
+		return e;
+	}
+	RootBorrow root;
+	NodeInfo info{};
+	auto err = root.dir.stat(norm.data(), norm.len, &info);
+	fsLock.unlock();
+	return err.is_ok() ? 0 : fsErrno(err);
+}
+
+// No resource limits exist on etos. The one answer that matters is the stack:
+// clang's `ensureSufficientStack` reads RLIMIT_STACK to decide how deep it may
+// recurse, and `run` gives a large-stack program 16 MiB (LARGE_STACK_SIZE_PAGES);
+// everything else is unlimited.
+int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
+	if (resource == RLIMIT_STACK) {
+		limit->rlim_cur = 16ull * 1024 * 1024;
+		limit->rlim_max = 16ull * 1024 * 1024;
+	} else {
+		limit->rlim_cur = RLIM_INFINITY;
+		limit->rlim_max = RLIM_INFINITY;
+	}
 	return 0;
 }
 
