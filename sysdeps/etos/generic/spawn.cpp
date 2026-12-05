@@ -251,9 +251,10 @@ struct CapPlan {
 // with them), and mlibc has no stderr slot — its fd 2 is stdout. A file action
 // naming 2 or 3 would replace one of those and break the child on its first
 // `Proc` call, so: fd 2 is a no-op for dup2/close (stderr already goes where
-// stdout does) and an error for open; fd 3 is refused.
+// stdout does) and an error for open; 3, 4 (FileSystem) and 5 (Clock) are refused.
 bool child_target_ok(int fd, int &e) {
-	if (fd == 3) {
+	// 4 and 5 are the FileSystem and Clock that `plan_caps` installs itself.
+	if (fd == 3 || fd == 4 || fd == 5) {
 		e = EINVAL;
 		return false;
 	}
@@ -267,9 +268,11 @@ bool was_target(const CapPlan &plan, int fd) {
 	return false;
 }
 
-void note_target(CapPlan &plan, int fd) {
-	if (plan.ntargets < CapPlan::MAX_TARGETS)
-		plan.targets[plan.ntargets++] = fd;
+bool note_target(CapPlan &plan, int fd) {
+	if (plan.ntargets >= CapPlan::MAX_TARGETS)
+		return false;
+	plan.targets[plan.ntargets++] = fd;
+	return true;
 }
 
 // Builds `plan` from the defaults plus `fa`. Returns 0 or errno; on failure
@@ -305,7 +308,8 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 				;
 			else if (op->fd != 2)
 				plan.caps[plan.ncaps++] = {ETOS_SPAWN_CLOSE, uint32_t(op->fd)};
-			note_target(plan, op->fd);
+			if (!e && !note_target(plan, op->fd))
+				e = E2BIG; // too many file actions to track
 			break;
 		case FDOP_DUP2:
 			if (op->srcfd < 0 || op->fd < 0 || !slot_present(uint32_t(op->srcfd)))
@@ -318,7 +322,8 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 				; // no stderr slot: mlibc's fd 2 is stdout already
 			else
 				plan.caps[plan.ncaps++] = {uint32_t(op->srcfd), uint32_t(op->fd)};
-			note_target(plan, op->fd);
+			if (!e && !note_target(plan, op->fd))
+				e = E2BIG; // too many file actions to track
 			break;
 		case FDOP_OPEN: {
 			if (op->fd < 0) {
@@ -338,7 +343,8 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 			}
 			plan.opened[plan.nopened++] = fd;
 			plan.caps[plan.ncaps++] = {uint32_t(fd), uint32_t(op->fd)};
-			note_target(plan, op->fd);
+			if (!e && !note_target(plan, op->fd))
+				e = E2BIG; // too many file actions to track
 			break;
 		}
 		case FDOP_CHDIR:
