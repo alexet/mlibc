@@ -1026,6 +1026,8 @@ int Sysdeps<Uname>::operator()(struct utsname *buf) {
 // Like Read/Write but at a caller-supplied offset, leaving the fd's own offset
 // untouched (File's RPCs are offset-explicit anyway). Needed by LLVM/clang.
 int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read) {
+	if (off < 0)
+		return EINVAL;
 	fsLock.lock();
 	OffsetEntry *entry = findEntryLocked(fd);
 	bool readable = entry && entry->readable;
@@ -1045,6 +1047,8 @@ int Sysdeps<Pread>::operator()(int fd, void *buf, size_t n, off_t off, ssize_t *
 }
 
 int Sysdeps<Pwrite>::operator()(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written) {
+	if (off < 0)
+		return EINVAL;
 	fsLock.lock();
 	OffsetEntry *entry = findEntryLocked(fd);
 	bool writable = entry && entry->writable;
@@ -1091,7 +1095,8 @@ int Sysdeps<GetCwd>::operator()(char *buffer, size_t size) {
 }
 
 // Existence check only (there is no permission model — access is the
-// capability's `Rights`): a path is accessible if it names anything.
+// capability's `Rights`): a path is accessible if it names anything. `mode` is
+// ignored, so W_OK/X_OK are not checked (W_OK succeeds under read-only /initfs).
 int Sysdeps<Access>::operator()(const char *path, int mode) {
 	(void)mode;
 	fsLock.lock();
@@ -1113,8 +1118,11 @@ int Sysdeps<Access>::operator()(const char *path, int mode) {
 // everything else is unlimited.
 int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit *limit) {
 	if (resource == RLIMIT_STACK) {
-		limit->rlim_cur = 16ull * 1024 * 1024;
-		limit->rlim_max = 16ull * 1024 * 1024;
+		// The conservative figure: every process has at least 2 MiB, but only
+		// some `run`-spawned programs get more, and over-reporting makes callers
+		// like clang recurse deeper than the real stack allows.
+		limit->rlim_cur = 2ull * 1024 * 1024;
+		limit->rlim_max = 2ull * 1024 * 1024;
 	} else {
 		limit->rlim_cur = RLIM_INFINITY;
 		limit->rlim_max = RLIM_INFINITY;
