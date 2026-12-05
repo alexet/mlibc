@@ -309,13 +309,15 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 			else if (op->fd != 2)
 				plan.caps[plan.ncaps++] = {ETOS_SPAWN_CLOSE, uint32_t(op->fd)};
 			if (!e && !note_target(plan, op->fd))
-				e = E2BIG; // too many file actions to track
+				e = ENOMEM; // too many file actions to track
 			break;
 		case FDOP_DUP2:
 			if (op->srcfd < 0 || op->fd < 0 || !slot_present(uint32_t(op->srcfd)))
 				e = EBADF;
 			else if (was_target(plan, op->srcfd))
 				e = ENOTSUP; // sources name the *parent's* slots, not earlier targets
+			else if ((op->fd == 4 || op->fd == 5) && op->srcfd == op->fd)
+				; // pass-through of the FileSystem/Clock the child already gets
 			else if (!child_target_ok(op->fd, e))
 				;
 			else if (op->fd == 2)
@@ -323,7 +325,7 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 			else
 				plan.caps[plan.ncaps++] = {uint32_t(op->srcfd), uint32_t(op->fd)};
 			if (!e && !note_target(plan, op->fd))
-				e = E2BIG; // too many file actions to track
+				e = ENOMEM; // too many file actions to track
 			break;
 		case FDOP_OPEN: {
 			if (op->fd < 0) {
@@ -344,7 +346,7 @@ int plan_caps(CapPlan &plan, const posix_spawn_file_actions_t *fa) {
 			plan.opened[plan.nopened++] = fd;
 			plan.caps[plan.ncaps++] = {uint32_t(fd), uint32_t(op->fd)};
 			if (!e && !note_target(plan, op->fd))
-				e = E2BIG; // too many file actions to track
+				e = ENOMEM; // too many file actions to track
 			break;
 		}
 		case FDOP_CHDIR:
