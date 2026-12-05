@@ -412,12 +412,16 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int *status, int flags, struct rusag
 		return ECHILD;
 	if (flags & WNOHANG)
 		return ENOSYS; // Proc.Join blocks; there is no non-blocking form
+	// Claim the child *before* joining, so that of two threads waiting on the
+	// same pid exactly one wins and the other gets ECHILD (the slot is closed
+	// below and may be reused, so a second waiter must never touch it).
+	if (!take_child(uint32_t(pid)))
+		return ECHILD;
 	{
 		Process child{uint32_t(pid)}; // closes the slot on the way out
 		child.join();
 	}
 	// Whether Join succeeded or found the process already gone, it has ended.
-	take_child(uint32_t(pid));
 	if (status)
 		*status = 0; // etos records no exit status
 	if (ret_pid)
